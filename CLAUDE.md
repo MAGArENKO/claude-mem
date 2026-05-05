@@ -1,90 +1,145 @@
-# Claude-Mem: AI Development Instructions
+# CLAUDE.md
 
-Claude-mem is a Claude Code plugin providing persistent memory across sessions. It captures tool usage, compresses observations using the Claude Agent SDK, and injects relevant context into future sessions.
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+## What This Project Is
+
+Claude-mem is a Claude Code plugin that provides persistent memory across sessions. It works by intercepting Claude Code lifecycle hooks, sending tool usage to a background worker that uses the Claude Agent SDK to extract structured observations, and injecting relevant context into future sessions via the `UserPromptSubmit` hook.
+
+## Build & Development Commands
+
+```bash
+npm run build-and-sync        # Full cycle: build → sync to ~/.claude/plugins → restart worker
+npm run build                 # Build only (esbuild bundles src/ → plugin/scripts/*.cjs + React viewer)
+npm run sync-marketplace      # Rsync plugin/ to installed location (skips if installed plugin is on beta branch)
+npm run sync-marketplace:force # Force rsync even on beta branch
+
+# Worker management (runs at ~/.claude/plugins/marketplaces/thedotmack/)
+npm run worker:start
+npm run worker:restart
+npm run worker:stop
+npm run worker:status
+npm run worker:logs           # Today's log file
+npm run worker:tail           # Tail today's log file
+
+# Tests
+npm test                      # All tests (bun test)
+bun test tests/sqlite/        # SQLite layer only
+bun test tests/worker/agents/ # Agent processing only
+bun test tests/worker/search/ # Search only
+bun test tests/context/       # Context generation only
+bun test tests/infrastructure/ # Process management only
+bun test tests/server/        # HTTP server only
+bun test <path-to-test-file>  # Single test file
+
+# Queue management
+npm run queue                 # Inspect pending queue
+npm run queue:process         # Process pending items
+npm run queue:clear           # Clear failed items
+
+# Cursor IDE integration
+npm run cursor:install
+npm run cursor:status
+```
 
 ## Architecture
 
-**5 Lifecycle Hooks**: SessionStart → UserPromptSubmit → PostToolUse → Summary → SessionEnd
+### Hook → Worker → Database Data Flow
 
-**Hooks** (`src/hooks/*.ts`) - TypeScript → ESM, built to `plugin/scripts/*-hook.js`
+The system has a strict one-way pipeline:
 
-**Worker Service** (`src/services/worker-service.ts`) - Express API on port 37777, Bun-managed, handles AI processing asynchronously
+1. **Claude Code fires a lifecycle hook** (SessionStart, UserPromptSubmit, PostToolUse, Stop)
+2. **Hook handlers** (`src/cli/handlers/`) normalize stdin input via platform adapters (`src/cli/adapters/`), then HTTP POST to the worker at `127.0.0.1:37777`
+3. **Worker HTTP routes** (`src/services/worker/http/routes/`) receive the request and dispatch to domain services
+4. **SDK Agent** (`src/services/worker/SDKAgent.ts`) spawns a separate Claude subprocess via `@anthropic-ai/claude-agent-sdk` to extract observations from tool usage. Gemini and OpenRouter are alternative providers in `GeminiAgent.ts` and `OpenRouterAgent.ts`
+5. **SQLite** (`src/services/sqlite/`) persists everything at `~/.claude-mem/claude-mem.db` using `bun:sqlite`
+6. **ChromaSync** (`src/services/sync/ChromaSync.ts`) optionally syncs to a vector DB for semantic search
+7. **Context injection**: On the next `SessionStart`, the context generator (`src/services/context/`) queries SQLite/Chroma and injects a `<claude-mem-context>` block into Claude's system prompt
 
-**Database** (`src/services/sqlite/`) - SQLite3 at `~/.claude-mem/claude-mem.db`
+### Worker Service Architecture
 
-**Search Skill** (`plugin/skills/mem-search/SKILL.md`) - HTTP API for searching past work, auto-invoked when users ask about history
+`src/services/worker-service.ts` is a slim CLI orchestrator (~300 lines). It handles `start|stop|restart|status|hook|cursor|--daemon` subcommands and delegates to:
 
-**Chroma** (`src/services/sync/ChromaSync.ts`) - Vector embeddings for semantic search
+- `src/services/server/` — Express app setup, middleware, error handling
+- `src/services/infrastructure/` — `ProcessManager.ts` (PID files, spawn), `HealthMonitor.ts` (port/version checks), `GracefulShutdown.ts`
+- `src/services/integrations/` — Cursor IDE hook installer
+- `src/services/worker/` — All business logic: routes, agents, search, session management
 
-**Viewer UI** (`src/ui/viewer/`) - React interface at http://localhost:37777, built to `plugin/ui/viewer.html`
+The worker is a **daemon** that runs continuously. Hooks start it if not already running (`ensureWorkerRunning` in `src/shared/worker-utils.ts`). On worker restart, active SDK sessions are lost; the system never resumes an SDK session after a worker restart (see `SDKAgent.ts` comments on `memorySessionId` vs `contentSessionId`).
 
-## Privacy Tags
-- `<private>content</private>` - User-level privacy control (manual, prevents storage)
+### Hook Command Routing
 
-**Implementation**: Tag stripping happens at hook layer (edge processing) before data reaches worker/database. See `src/utils/tag-stripping.ts` for shared utilities.
+All hooks go through a single CLI entry point: `worker-service.cjs hook <platform> <event>`. The platform (currently `claude-code`) determines the adapter, and the event (`context`, `session-init`, `observation`, `summarize`) selects the handler. This maps to `plugin/hooks/hooks.json` which defines the actual Claude Code hook configuration.
 
-## Build Commands
+### Build Output
 
-```bash
-npm run build-and-sync        # Build, sync to marketplace, restart worker
-```
+`npm run build` (esbuild via `scripts/build-hooks.js`) produces:
+- `plugin/scripts/worker-service.cjs` — The main daemon + hook CLI, runs under Bun
+- `plugin/scripts/mcp-server.cjs` — MCP server for search access
+- `plugin/scripts/context-generator.cjs` — Standalone context renderer
+- `plugin/ui/viewer.html` — Bundled React viewer (from `src/ui/viewer/`)
 
-## Configuration
+All CJS bundles use `#!/usr/bin/env bun` and are minified. `bun:sqlite` is externalized (Bun built-in, not bundled).
 
-Settings are managed in `~/.claude-mem/settings.json`. The file is auto-created with defaults on first run.
+### SDK Agent Sessions
 
-## File Locations
+The memory agent is **observer only** — it is spawned with all tools disallowed (`Bash`, `Read`, `Write`, `Edit`, etc.) to prevent infinite loops. It receives tool usage from the user's actual Claude Code session and outputs XML blocks (`<observation>...</observation>`) that the parser in `src/sdk/parser.ts` extracts and stores.
 
-- **Source**: `<project-root>/src/`
-- **Built Plugin**: `<project-root>/plugin/`
-- **Installed Plugin**: `~/.claude/plugins/marketplaces/thedotmack/`
-- **Database**: `~/.claude-mem/claude-mem.db`
-- **Chroma**: `~/.claude-mem/chroma/`
+Agent providers are selected via `CLAUDE_MEM_PROVIDER` setting: `claude` (default, uses CLI subscription), `gemini` (uses `CLAUDE_MEM_GEMINI_API_KEY`), or `openrouter` (uses `CLAUDE_MEM_OPENROUTER_API_KEY`).
 
-## Exit Code Strategy
+### Mode System
 
-Claude-mem hooks use specific exit codes per Claude Code's hook contract:
+Observation types and agent prompts are configurable via **mode profiles** in `plugin/modes/*.json`. The default mode is `code`. Modes support inheritance via `--` separator (e.g. `code--ja` inherits from `code` with Japanese prompts). The active mode is set via `CLAUDE_MEM_MODE` in settings. `ModeManager` is a singleton loaded once per worker process.
 
-- **Exit 0**: Success or graceful shutdown (Windows Terminal closes tabs)
-- **Exit 1**: Non-blocking error (stderr shown to user, continues)
-- **Exit 2**: Blocking error (stderr fed to Claude for processing)
+### Search Architecture
 
-**Philosophy**: Worker/hook errors exit with code 0 to prevent Windows Terminal tab accumulation. The wrapper/plugin layer handles restart logic. ERROR-level logging is maintained for diagnostics.
+Search uses a strategy pattern (`src/services/worker/search/strategies/`):
+- `SQLiteSearchStrategy` — Full-text search (FTS5) via `bun:sqlite`
+- `ChromaSearchStrategy` — Pure semantic vector search
+- `HybridSearchStrategy` — SQLite metadata filter + Chroma semantic ranking, intersection of results
 
-See `private/context/claude-code/exit-codes.md` for full hook behavior matrix.
+`SearchManager` picks the appropriate strategy based on query parameters and Chroma availability.
 
-## Requirements
+### Privacy & Tag Stripping
 
-- **Bun** (all platforms - auto-installed if missing)
-- **uv** (all platforms - auto-installed if missing, provides Python for Chroma)
-- Node.js
+Two XML tags are stripped **at the hook layer** before any data reaches the worker:
+- `<claude-mem-context>...</claude-mem-context>` — Auto-injected context (prevents recursive storage)
+- `<private>...</private>` — User-controlled privacy
 
-## Documentation
+See `src/utils/tag-stripping.ts`. The MAX_TAG_COUNT guard (100 tags) protects against ReDoS.
 
-**Public Docs**: https://docs.claude-mem.ai (Mintlify)
-**Source**: `docs/public/` - MDX files, edit `docs.json` for navigation
-**Deploy**: Auto-deploys from GitHub on push to main
+## Key File Locations
 
-## Pro Features Architecture
+| What | Where |
+|------|-------|
+| Source | `src/` |
+| Built plugin | `plugin/` |
+| Installed plugin | `~/.claude/plugins/marketplaces/thedotmack/` |
+| Database | `~/.claude-mem/claude-mem.db` |
+| Settings | `~/.claude-mem/settings.json` |
+| Logs | `~/.claude-mem/logs/worker-YYYY-MM-DD.log` |
+| Chroma data | `~/.claude-mem/chroma/` |
+| Mode profiles | `plugin/modes/*.json` |
+| Hook config | `plugin/hooks/hooks.json` |
 
-Claude-mem is designed with a clean separation between open-source core functionality and optional Pro features.
+## Settings
 
-**Open-Source Core** (this repository):
+All settings live in `~/.claude-mem/settings.json`, auto-created with defaults from `SettingsDefaultsManager` (`src/shared/SettingsDefaultsManager.ts`). Settings are read at runtime (not build time) — change them without rebuilding. Key settings: `CLAUDE_MEM_MODEL`, `CLAUDE_MEM_PROVIDER`, `CLAUDE_MEM_WORKER_PORT` (default 37777), `CLAUDE_MEM_DATA_DIR`, `CLAUDE_MEM_MODE`, `CLAUDE_MEM_LOG_LEVEL`.
 
-- All worker API endpoints on localhost:37777 remain fully open and accessible
-- Pro features are headless - no proprietary UI elements in this codebase
-- Pro integration points are minimal: settings for license keys, tunnel provisioning logic
-- The architecture ensures Pro features extend rather than replace core functionality
+## Exit Codes
 
-**Pro Features** (coming soon, external):
+Per Claude Code's hook contract (`src/shared/hook-constants.ts`):
+- **0**: Success
+- **1**: Non-blocking error (stderr logged, session continues)
+- **2**: Blocking error (stderr shown to user, may inject into context)
+- **3**: User-message only (used by Cursor platform adapter)
 
-- Enhanced UI (Memory Stream) connects to the same localhost:37777 endpoints as the open viewer
-- Additional features like advanced filtering, timeline scrubbing, and search tools
-- Access gated by license validation, not by modifying core endpoints
-- Users without Pro licenses continue using the full open-source viewer UI without limitation
+Hook errors generally exit 0 (not 1 or 2) to avoid Windows Terminal tab accumulation on repeated failures.
 
-This architecture preserves the open-source nature of the project while enabling sustainable development through optional paid features.
+## Important Constraints
 
-## Important
-
-No need to edit the changelog ever, it's generated automatically.
+- **Never edit `CHANGELOG.md`** — it is auto-generated by `npm run changelog:generate`
+- **`bun:sqlite` is Bun-only** — all database code must run under Bun, not Node.js
+- **Do not import `logger` in `SettingsDefaultsManager`** — circular dependency (logger depends on SettingsDefaultsManager for initialization)
+- `sync-marketplace` will refuse to rsync if the installed plugin is on a non-`main` git branch (beta protection); use `--force` to override
+- Worker restart clears all in-memory SDK sessions; the `memorySessionId` on `ActiveSession` must not be used to resume after a worker restart
