@@ -1,90 +1,137 @@
-# Claude-Mem: AI Development Instructions
+# CLAUDE.md
 
-Claude-mem is a Claude Code plugin providing persistent memory across sessions. It captures tool usage, compresses observations using the Claude Agent SDK, and injects relevant context into future sessions.
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
-## Architecture
+## What This Is
 
-**5 Lifecycle Hooks**: SessionStart → UserPromptSubmit → PostToolUse → Summary → SessionEnd
-
-**Hooks** (`src/hooks/*.ts`) - TypeScript → ESM, built to `plugin/scripts/*-hook.js`
-
-**Worker Service** (`src/services/worker-service.ts`) - Express API on port 37777, Bun-managed, handles AI processing asynchronously
-
-**Database** (`src/services/sqlite/`) - SQLite3 at `~/.claude-mem/claude-mem.db`
-
-**Search Skill** (`plugin/skills/mem-search/SKILL.md`) - HTTP API for searching past work, auto-invoked when users ask about history
-
-**Chroma** (`src/services/sync/ChromaSync.ts`) - Vector embeddings for semantic search
-
-**Viewer UI** (`src/ui/viewer/`) - React interface at http://localhost:37777, built to `plugin/ui/viewer.html`
-
-## Privacy Tags
-- `<private>content</private>` - User-level privacy control (manual, prevents storage)
-
-**Implementation**: Tag stripping happens at hook layer (edge processing) before data reaches worker/database. See `src/utils/tag-stripping.ts` for shared utilities.
+Claude-mem is a Claude Code plugin providing persistent memory across sessions. It captures tool usage via hooks, compresses observations using the Claude Agent SDK, stores them in SQLite + Chroma, and injects relevant context into future sessions.
 
 ## Build Commands
 
 ```bash
-npm run build-and-sync        # Build, sync to marketplace, restart worker
+npm run build              # Build only (esbuild bundles src/ → plugin/scripts/*.cjs)
+npm run build-and-sync     # Build + sync to installed plugin + restart worker (dev cycle)
+npm run sync-marketplace   # Sync plugin/ to ~/.claude/plugins/marketplaces/thedotmack/
+bun test                   # Run all tests
+bun test tests/sqlite/     # Run a specific test directory
+bun test tests/sqlite/observations.test.ts  # Run a single test file
+npm run worker:logs        # View today's worker logs
+npm run worker:restart     # Restart running worker daemon
+npm run queue              # Check pending observation queue
 ```
 
-## Configuration
+The `npm run build` script (`scripts/build-hooks.js`) uses esbuild to bundle three entry points into `plugin/scripts/`:
+- `worker-service.cjs` — the Express daemon and CLI entrypoint (shebang: `#!/usr/bin/env bun`)
+- `mcp-server.cjs` — MCP protocol server (shebang: `#!/usr/bin/env node`)
+- `context-generator.cjs` — standalone context injection utility
 
-Settings are managed in `~/.claude-mem/settings.json`. The file is auto-created with defaults on first run.
+All three externalize `bun:sqlite` since that's a Bun built-in. The React viewer is built separately by `scripts/build-viewer.js`.
+
+## Architecture
+
+### Hook Lifecycle
+
+Five hooks fire in sequence during a Claude Code session:
+
+```
+Setup → SessionStart → UserPromptSubmit → PostToolUse → Stop
+```
+
+Configured in `plugin/hooks/hooks.json`. Each hook invokes `worker-service.cjs` in two steps:
+1. `start` — ensure the daemon is running
+2. `hook <platform> <event>` — dispatch the hook with stdin JSON
+
+The `bun-runner.js` wrapper ensures hooks always run under Bun.
+
+### CLI Pipeline (`src/cli/`)
+
+The `hook-command.ts` entrypoint processes each hook event:
+1. Reads JSON from stdin via `stdin-reader.ts`
+2. Selects a **platform adapter** (`src/cli/adapters/`) — normalizes input from Claude Code or Cursor into a common format
+3. Selects an **event handler** (`src/cli/handlers/`) — one handler per event type: `context`, `session-init`, `observation`, `summarize`, `file-edit`, `user-message`
+4. Formats output via the adapter and writes JSON to stdout
+5. Exits with `HOOK_EXIT_CODES` (0=success, 1=non-blocking error, 2=blocking error)
+
+### Worker Service (`src/services/worker-service.ts`)
+
+A persistent Express daemon on port 37777 (configurable via `CLAUDE_MEM_WORKER_PORT`). It runs as a Bun process and is spawned/managed automatically by hooks. It is also the CLI entrypoint for `start|stop|restart|status|hook` subcommands.
+
+Internally organized into sub-modules:
+- `src/services/infrastructure/` — `ProcessManager`, `HealthMonitor`, `GracefulShutdown`
+- `src/services/server/` — Express setup, middleware, error handling
+- `src/services/worker/http/routes/` — route handlers: `SessionRoutes`, `SearchRoutes`, `DataRoutes`, `ViewerRoutes`, `SettingsRoutes`, `LogsRoutes`
+- `src/services/worker/agents/` — shared `ResponseProcessor`, `ObservationBroadcaster`, SSE broadcasting
+- `src/services/worker/search/` — `SearchOrchestrator` with strategies: `SQLiteSearchStrategy`, `ChromaSearchStrategy`, `HybridSearchStrategy`
+- `src/services/integrations/` — Cursor IDE integration
+
+### AI Processing Pipeline
+
+When a PostToolUse hook fires, the worker queues a session for processing. `SDKAgent` (or `GeminiAgent`/`OpenRouterAgent`) runs a Claude subprocess via `@anthropic-ai/claude-agent-sdk`:
+
+1. Prompts are built from `src/sdk/prompts.ts`
+2. Agent responses are parsed by `src/sdk/parser.ts` — looks for XML `<observation>` and `<summary>` blocks
+3. `ResponseProcessor` atomically stores parsed data to SQLite, syncs to Chroma, and broadcasts via SSE
+
+The memory agent is observer-only — all tools are disallowed to prevent infinite loops.
+
+### Database (`src/services/sqlite/`)
+
+Uses **`bun:sqlite`** (not better-sqlite3). `ClaudeMemDatabase` is the single entry point. Pass `:memory:` for tests.
+
+Modules: `Sessions`, `Observations`, `Summaries`, `Prompts`, `SessionSearch`, `PendingMessageStore`, `Timeline`. Migrations run automatically on startup.
+
+Key paths (from `src/shared/paths.ts`):
+- DB: `~/.claude-mem/claude-mem.db`
+- Data dir: `~/.claude-mem/` (configurable via `CLAUDE_MEM_DATA_DIR`)
+- Settings: `~/.claude-mem/settings.json`
+- Observer sessions: `~/.claude-mem/observer-sessions/`
+
+### Settings System
+
+All configuration lives in `SettingsDefaultsManager` (`src/shared/SettingsDefaultsManager.ts`). It reads `~/.claude-mem/settings.json` and falls back to defaults. Supports multiple AI providers: `claude` (default, via Agent SDK CLI), `gemini`, `openrouter`.
+
+### Privacy Tags
+
+`<private>content</private>` in any hook input strips that content before it reaches the worker or database. Stripping happens in the hook layer via `src/utils/tag-stripping.ts`.
+
+## Key Conventions
+
+**Source vs. plugin separation**: All source TypeScript lives in `src/`. The `plugin/` directory contains only built artifacts and static assets — never edit `plugin/scripts/*.cjs` directly.
+
+**ESM/CJS duality**: Source files are ESM (`.js` imports). The esbuild output is CJS (`.cjs`) because hooks run under both Node and Bun. `src/shared/paths.ts` handles `__dirname` for both runtimes.
+
+**Exit code discipline**: Hooks must use `HOOK_EXIT_CODES` from `src/shared/hook-constants.ts`. Worker errors exit 0 to prevent Windows Terminal tab accumulation — log the error but don't surface it as a hook failure.
+
+**Tests use in-memory SQLite**: Always construct `new ClaudeMemDatabase(':memory:')` in `beforeEach` and `.db.close()` in `afterEach`. Tests use `bun:test`.
+
+**Observation XML format**: Agents emit structured XML that `parser.ts` extracts:
+```xml
+<observation>
+  <type>discovery|learned|completed|investigated|next_steps</type>
+  <title>...</title>
+  <facts><fact>...</fact></facts>
+  <concepts><concept>...</concept></concepts>
+  <files_read><file>...</file></files_read>
+  <files_modified><file>...</file></files_modified>
+</observation>
+```
+
+**Changelog**: Never edit `CHANGELOG.md` — it is auto-generated by `scripts/generate-changelog.js`.
 
 ## File Locations
 
-- **Source**: `<project-root>/src/`
-- **Built Plugin**: `<project-root>/plugin/`
-- **Installed Plugin**: `~/.claude/plugins/marketplaces/thedotmack/`
-- **Database**: `~/.claude-mem/claude-mem.db`
-- **Chroma**: `~/.claude-mem/chroma/`
-
-## Exit Code Strategy
-
-Claude-mem hooks use specific exit codes per Claude Code's hook contract:
-
-- **Exit 0**: Success or graceful shutdown (Windows Terminal closes tabs)
-- **Exit 1**: Non-blocking error (stderr shown to user, continues)
-- **Exit 2**: Blocking error (stderr fed to Claude for processing)
-
-**Philosophy**: Worker/hook errors exit with code 0 to prevent Windows Terminal tab accumulation. The wrapper/plugin layer handles restart logic. ERROR-level logging is maintained for diagnostics.
-
-See `private/context/claude-code/exit-codes.md` for full hook behavior matrix.
+| Location | Purpose |
+|---|---|
+| `src/` | All TypeScript source |
+| `plugin/` | Built plugin (deployed to `~/.claude/plugins/marketplaces/thedotmack/`) |
+| `plugin/hooks/hooks.json` | Hook configuration |
+| `plugin/modes/` | Claude Code mode definitions (JSON) |
+| `docs/public/` | Mintlify docs source (MDX) — auto-deploys on push to main |
+| `scripts/` | Dev utilities (build, publish, translate, debug) |
+| `tests/` | Bun test suites, mirroring `src/` structure |
 
 ## Requirements
 
-- **Bun** (all platforms - auto-installed if missing)
-- **uv** (all platforms - auto-installed if missing, provides Python for Chroma)
-- Node.js
-
-## Documentation
-
-**Public Docs**: https://docs.claude-mem.ai (Mintlify)
-**Source**: `docs/public/` - MDX files, edit `docs.json` for navigation
-**Deploy**: Auto-deploys from GitHub on push to main
-
-## Pro Features Architecture
-
-Claude-mem is designed with a clean separation between open-source core functionality and optional Pro features.
-
-**Open-Source Core** (this repository):
-
-- All worker API endpoints on localhost:37777 remain fully open and accessible
-- Pro features are headless - no proprietary UI elements in this codebase
-- Pro integration points are minimal: settings for license keys, tunnel provisioning logic
-- The architecture ensures Pro features extend rather than replace core functionality
-
-**Pro Features** (coming soon, external):
-
-- Enhanced UI (Memory Stream) connects to the same localhost:37777 endpoints as the open viewer
-- Additional features like advanced filtering, timeline scrubbing, and search tools
-- Access gated by license validation, not by modifying core endpoints
-- Users without Pro licenses continue using the full open-source viewer UI without limitation
-
-This architecture preserves the open-source nature of the project while enabling sustainable development through optional paid features.
-
-## Important
-
-No need to edit the changelog ever, it's generated automatically.
+- **Bun** ≥1.0 (auto-installed if missing)
+- **Node.js** ≥18 (for MCP server and some hooks)
+- **uv** (auto-installed; provides Python runtime for Chroma)
